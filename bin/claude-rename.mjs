@@ -10,9 +10,11 @@
  *   claude-rename backfill        Name all untitled sessions
  *   claude-rename rename <id> <t> Manually rename a session
  *   claude-rename status          Show hook status
+ *   claude-rename cleanup         Remove files left behind by naming workers
+ *   claude-rename reset           Resume naming after the circuit breaker trips
  */
 
-import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, appendFileSync, unlinkSync, readdirSync, chmodSync } from "fs";
+import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, appendFileSync, unlinkSync, readdirSync, chmodSync, rmSync, statSync } from "fs";
 import { join, dirname } from "path";
 import { homedir } from "os";
 import { fileURLToPath } from "url";
@@ -20,6 +22,7 @@ import { execFileSync } from "child_process";
 import { discoverSessions, parseSession } from "../src/sessions.mjs";
 import { generateTitle } from "../src/namer.mjs";
 import { isMarkerStale } from "../src/hook.mjs";
+import { readBreaker, resetBreaker, findWorkerLeftovers } from "../src/rename-safety.mjs";
 
 const DEFAULT_MODEL = "haiku";
 const PKG_VERSION = JSON.parse(
@@ -33,6 +36,9 @@ const HOOK_SOURCE = join(__dirname, "..", "src", "hook.mjs");
 const PROMPT_SOURCE = join(__dirname, "..", "src", "title-prompt.mjs");
 const HOOK_DEST = join(homedir(), ".claude", "hooks", "claude-rename.mjs");
 const PROMPT_DEST = join(homedir(), ".claude", "hooks", "title-prompt.mjs");
+// Modules the hook imports, copied next to it under the same name.
+const HELPER_MODULES = ["rename-safety.mjs", "rename-continuation.mjs"];
+const LOG_FILE = join(homedir(), ".claude-rename.log");
 const RUNNER_DEST = join(homedir(), ".claude", "hooks", "claude-rename-runner.sh");
 const SETTINGS_FILE = join(homedir(), ".claude", "settings.json");
 const MARKER_DIR = join(homedir(), ".claude", ".session-namer-named");
@@ -76,6 +82,12 @@ switch (command) {
     break;
   case "status":
     cmdStatus();
+    break;
+  case "cleanup":
+    cmdCleanup();
+    break;
+  case "reset":
+    cmdReset();
     break;
   case "help":
   case "--help":
@@ -158,6 +170,10 @@ function cmdInstall() {
   console.log(`  Hook v${PKG_VERSION} copied to ${HOOK_DEST}`);
   copyFileSync(PROMPT_SOURCE, PROMPT_DEST);
   console.log(`  Prompt helper copied to ${PROMPT_DEST}`);
+  for (const name of HELPER_MODULES) {
+    copyFileSync(join(__dirname, "..", "src", name), join(hooksDir, name));
+  }
+  console.log(`  Helper modules copied: ${HELPER_MODULES.join(", ")}`);
   writeFileSync(RUNNER_DEST, generateRunnerScript());
   chmodSync(RUNNER_DEST, 0o755);
   console.log(`  Runner script created at ${RUNNER_DEST}`);
@@ -223,6 +239,11 @@ function cmdUninstall() {
   if (existsSync(RUNNER_DEST)) {
     unlinkSync(RUNNER_DEST);
     console.log(`  Runner script removed from ${RUNNER_DEST}`);
+  }
+
+  for (const name of HELPER_MODULES) {
+    const p = join(homedir(), ".claude", "hooks", name);
+    if (existsSync(p)) unlinkSync(p);
   }
 
   if (existsSync(SETTINGS_FILE)) {
@@ -435,6 +456,12 @@ function cmdStatus() {
   console.log(`  Hook file:     ${hookInstalled ? `installed, v${hookVersion}` : "not installed"}`);
   const promptInstalled = existsSync(PROMPT_DEST);
   console.log(`  Prompt helper: ${promptInstalled ? "installed" : "not installed"}`);
+  const missingHelpers = HELPER_MODULES.filter(
+    (name) => !existsSync(join(homedir(), ".claude", "hooks", name)),
+  );
+  if (hookInstalled && missingHelpers.length) {
+    console.log(`  Helpers:       missing ${missingHelpers.join(", ")} (re-run install)`);
+  }
   const runnerInstalled = existsSync(RUNNER_DEST);
   console.log(`  Runner script: ${runnerInstalled ? "installed" : "not installed"}`);
 
@@ -475,7 +502,80 @@ function cmdStatus() {
       (stale ? ` (${stale} stale "naming" markers will be retried)` : ""),
   );
 
+  const breaker = readBreaker();
+  console.log(
+    `  Breaker:       ${breaker ? `TRIPPED ${breaker.trippedAt || ""} — ${breaker.reason}. Naming is paused; run 'claude-rename reset'` : "ok"}`,
+  );
+
+  // Current workers leave an empty folder behind; only files are worth a warning.
+  const leftovers = findWorkerLeftovers().filter((l) => l.files > 0);
+  if (leftovers.length) {
+    const total = leftovers.reduce((sum, l) => sum + l.bytes, 0);
+    console.log(
+      `  Leftovers:     ${formatBytes(total)} in ${leftovers.length} worker director${leftovers.length === 1 ? "y" : "ies"} — run 'claude-rename cleanup'`,
+    );
+  }
+
   console.log("");
+}
+
+// ─── Cleanup ─────────────────────────────────────────────────────────────────
+
+function formatBytes(n) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+function cmdCleanup() {
+  const apply = hasFlag("--yes") || hasFlag("-y");
+  console.log(`claude-rename cleanup${apply ? "" : " (dry run — pass --yes to delete)"}\n`);
+
+  const leftovers = findWorkerLeftovers();
+  let total = 0;
+  for (const l of leftovers) {
+    total += l.bytes;
+    console.log(`  ${formatBytes(l.bytes).padStart(9)}  ${l.files} files  ${l.path}`);
+    if (apply) rmSync(l.path, { recursive: true, force: true });
+  }
+  if (!leftovers.length) console.log("  No worker directories found.");
+
+  const logLines = 2000;
+  let logNote = "";
+  try {
+    const size = statSync(LOG_FILE).size;
+    if (size > 1024 * 1024) {
+      logNote = `  Log ${LOG_FILE} is ${formatBytes(size)}; ${apply ? "trimmed" : "would trim"} to the last ${logLines} lines.`;
+      if (apply) {
+        const lines = readFileSync(LOG_FILE, "utf-8").split("\n");
+        writeFileSync(LOG_FILE, lines.slice(-logLines - 1).join("\n"));
+      }
+    }
+  } catch {}
+  if (logNote) console.log(logNote);
+
+  console.log(
+    `\n${apply ? "Freed" : "Would free"} ${formatBytes(total)}.` +
+      (apply || !leftovers.length ? "" : " These hold only the naming prompts and replies, no session of yours."),
+  );
+  console.log("");
+}
+
+// ─── Reset ───────────────────────────────────────────────────────────────────
+
+function cmdReset() {
+  const breaker = readBreaker();
+  resetBreaker();
+  if (breaker) {
+    console.log(`Circuit breaker reset (was: ${breaker.reason}). Naming resumes on the next turn.`);
+    console.log("If it trips again, the hook is likely looping: check 'claude-rename status' and ~/.claude-rename.log.");
+  } else {
+    console.log("Circuit breaker was not tripped. Nothing to reset.");
+  }
 }
 
 // ─── Markers ─────────────────────────────────────────────────────────────────
@@ -523,6 +623,8 @@ Usage:
   claude-rename backfill --model <model>    Use a specific model (default: haiku)
   claude-rename rename <id> <title>         Manually rename a session
   claude-rename status                      Show installation status
+  claude-rename cleanup [--yes]             Remove files left by naming workers
+  claude-rename reset                       Resume naming after the breaker trips
   claude-rename help                        Show this help
 
 Models:
@@ -540,11 +642,12 @@ How it works:
   For backfilling old sessions, 'claude-rename backfill' uses 'claude -p'
   (pipe mode) from your existing Claude Code subscription.
 
-Config:
-  Set default model in ~/.claude-rename.json: {"model": "haiku"}
+Config (~/.claude-rename.json):
+  {"model": "haiku"}               Model used for titles
+  {"maxSpawnsPerMinute": 20}       Circuit breaker limit for naming workers
 
 Setup:
-  1. npx github:AKett93/claude-session-rename install
+  1. npx github:nogara/claude-session-rename install
      (or: git clone, then npm link, then claude-rename install)
   2. Start using Claude Code — sessions auto-name themselves!
   3. claude-rename backfill   (to name existing sessions)

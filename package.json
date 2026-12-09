@@ -1,6 +1,6 @@
 {
   "name": "claude-rename",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Auto-name Claude Code sessions with AI-powered descriptive titles",
   "type": "module",
   "scripts": {
@@ -28,10 +28,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/AKett93/claude-session-rename.git"
+    "url": "https://github.com/nogara/claude-session-rename.git"
   },
-  "homepage": "https://github.com/AKett93/claude-session-rename#readme",
+  "homepage": "https://github.com/nogara/claude-session-rename#readme",
   "bugs": {
-    "url": "https://github.com/AKett93/claude-session-rename/issues"
+    "url": "https://github.com/nogara/claude-session-rename/issues"
   }
 }
