@@ -6,7 +6,8 @@
 import { spawn } from "child_process";
 import { appendFileSync, readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join, dirname } from "path";
-import { homedir, tmpdir } from "os";
+import { homedir } from "os";
+import { workerDir, workerEnv } from "./rename-safety.mjs";
 
 const LOG_FILE = join(homedir(), ".claude-rename.log");
 
@@ -17,16 +18,16 @@ const LOG_FILE = join(homedir(), ".claude-rename.log");
 //                             Bash, read files, or trigger hooks
 //   --setting-sources ""      ignore the user's settings, hooks, MCP servers
 //                             and CLAUDE.md so the worker is fast and isolated
+//   --strict-mcp-config       no MCP servers at all, including the claude.ai
+//                             connectors that --setting-sources does not cover
 export const WORKER_CLI_FLAGS = [
   "--no-session-persistence",
   "--tools",
   "",
   "--setting-sources",
   "",
+  "--strict-mcp-config",
 ];
-
-// Run from the OS temp dir so a stray cwd-relative read hits nothing useful.
-const WORKER_CWD = tmpdir();
 
 const TITLE_PROMPT_RULES = `Rules:
 - 3-6 words, kebab-case, lowercase, max 50 characters
@@ -173,8 +174,16 @@ export function generateTitleViaCLI(prompt, model, timeoutMs = 30000) {
       resolve(value);
     };
 
+    // Run in a dedicated directory, with a marker in the environment, so the
+    // Stop hook can recognise a worker session even if the flags above ever
+    // stop keeping hooks out of it (see rename-safety.mjs).
+    const cwd = workerDir();
+    try {
+      mkdirSync(cwd, { recursive: true });
+    } catch {}
     const child = spawn("claude", ["-p", "--model", model, ...WORKER_CLI_FLAGS], {
-      cwd: WORKER_CWD,
+      cwd,
+      env: workerEnv(),
       stdio: ["pipe", "pipe", "pipe"],
     });
 

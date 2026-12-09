@@ -2,7 +2,9 @@
 
 Auto-name your Claude Code sessions with descriptive, AI-powered titles.
 
-Fork of [sathwick-p/claude-rename](https://github.com/sathwick-p/claude-rename) with a hardened `claude -p` worker, self-healing session markers, and a version-stamped installer.
+Fork of [sathwick-p/claude-rename](https://github.com/sathwick-p/claude-rename), built on [AKett93/claude-session-rename](https://github.com/AKett93/claude-session-rename) (hardened `claude -p` worker, self-healing markers, session chains) and [coreynilan-close/claude-rename](https://github.com/coreynilan-close/claude-rename) (continuation suffixes). This fork adds layered loop protection, a circuit breaker and a cleanup command.
+
+> **Upgrading from sathwick-p/claude-rename?** Its Stop hook names the `claude -p` worker's own session, which fires the hook again: an endless chain of workers that can create tens of thousands of sessions a day, fill `~/.claude/projects` with gigabytes and spend your plan's usage. Install this fork, then run `claude-rename cleanup` to see what was left behind and `claude-rename cleanup --yes` to remove it.
 
 **Before:** `claude --resume` shows `"i need to write some sort of..."` truncated gibberish.
 
@@ -15,7 +17,7 @@ Fork of [sathwick-p/claude-rename](https://github.com/sathwick-p/claude-rename) 
 ### One-liner (just the hook)
 
 ```bash
-curl -sL https://raw.githubusercontent.com/AKett93/claude-session-rename/main/install.sh | bash
+curl -sL https://raw.githubusercontent.com/nogara/claude-session-rename/main/install.sh | bash
 ```
 
 This downloads the hook file plus its shared prompt helper, then registers the hook in your Claude Code settings. That's it — new sessions auto-name themselves.
@@ -24,16 +26,16 @@ This downloads the hook file plus its shared prompt helper, then registers the h
 
 ```bash
 # Run any command directly from GitHub:
-npx github:AKett93/claude-session-rename install
-npx github:AKett93/claude-session-rename list
-npx github:AKett93/claude-session-rename backfill
-npx github:AKett93/claude-session-rename status
+npx github:nogara/claude-session-rename install
+npx github:nogara/claude-session-rename list
+npx github:nogara/claude-session-rename backfill
+npx github:nogara/claude-session-rename status
 ```
 
 ### From source
 
 ```bash
-git clone https://github.com/AKett93/claude-session-rename.git
+git clone https://github.com/nogara/claude-session-rename.git
 cd claude-session-rename
 npm link           # makes `claude-rename` available globally
 claude-rename install
@@ -48,6 +50,29 @@ claude-rename install
 5. **Completely silent** — the hook never shows any output to the user
 6. **Idempotent** — only names each session once, subsequent turns are a no-op
 7. **Self-healing** — if a worker dies, the session is retried after 5 minutes rather than left untitled
+8. **Loop-proof** — a worker can never trigger another worker (see below)
+
+### Loop protection
+
+The worker is itself a Claude Code session, so a careless hook names its own worker forever. Four independent layers stop that; any one of them is enough:
+
+| Layer | How |
+|---|---|
+| Worker flags | `claude -p --setting-sources "" --strict-mcp-config --tools "" --no-session-persistence`: no hooks, no MCP servers, no tools, no session file |
+| Environment marker | The worker runs with `CLAUDE_RENAME_WORKER=1`; the hook exits at once when it sees it |
+| Worker directory | The worker runs in `<tmp>/claude-rename-worker` (resolved, so `/var` vs `/private/var` on macOS cannot hide it); the hook ignores sessions there |
+| Circuit breaker | More than 20 workers in a minute (`maxSpawnsPerMinute`) and the hook stops spawning, logs why, and waits for `claude-rename reset` |
+
+`claude-rename status` shows whether the breaker has tripped and whether worker files are left on disk.
+
+### Continuations
+
+When a session picks up where an earlier one left off, it inherits that title with a `-ptN` suffix instead of getting an unrelated one, and no model is called:
+
+- **Stated in the first messages:** `this is a continuation of fix-webhook-retry` → `fix-webhook-retry-pt2` (then `-pt3`, … counted from the titles already in the project).
+- **`/pickup` command:** the title is read from `~/.claude/handoffs/latest.session`, which a companion `/handoff` command writes.
+
+Checkpoint resume prompts (session chains, below) take precedence.
 
 ### Session chains
 
@@ -68,7 +93,9 @@ The session is titled `infra-migration #3 · <topic>`, where the topic describes
 | `claude-rename list [--project <filter>]` | List all sessions with their titles |
 | `claude-rename backfill [--dry-run] [--model <model>]` | Bulk-name all untitled sessions |
 | `claude-rename rename <id> <title>` | Manually rename a specific session by exact session ID |
-| `claude-rename status` | Show hook installation status |
+| `claude-rename status` | Show hook installation status, breaker state and leftovers |
+| `claude-rename cleanup [--yes]` | List (or, with `--yes`, delete) files left by naming workers, and trim a large log |
+| `claude-rename reset` | Resume naming after the circuit breaker has tripped |
 
 ## Model selection
 
@@ -83,7 +110,7 @@ claude-rename backfill --model opus       # highest quality
 The hook's background fallback also uses AI. Set a default model in `~/.claude-rename.json`:
 
 ```json
-{"model": "haiku"}
+{"model": "haiku", "maxSpawnsPerMinute": 20}
 ```
 
 ## Architecture
@@ -94,11 +121,15 @@ You ask Claude something
 Claude responds (Stop event fires)
         |
    Hook checks:
+        |-- Running inside a naming worker? -> skip
         |-- Already named? -> skip (O(1) marker file check)
         |-- Context limit / abort stop? -> skip (never block)
         |-- No real conversation yet? -> skip
+        |-- Breaker tripped / too many spawns? -> skip, log
         |
-   Spawn background worker (claude -p --model haiku)
+   Continuation of an earlier session? -> title <base>-ptN, done
+        |
+   Spawn background worker (claude -p --model haiku, isolated)
         |
    Worker generates title -> writes to JSONL -> marks done
         |
@@ -140,9 +171,13 @@ This is the same format Claude Code's built-in `/rename` command uses.
 | `~/.claude/hooks/claude-rename-runner.sh` | Shell wrapper that finds node (NVM/fnm/volta/system) |
 | `~/.claude/hooks/claude-rename.mjs` | The Stop hook (copied during install) |
 | `~/.claude/hooks/title-prompt.mjs` | Shared title prompt and normalization helper |
+| `~/.claude/hooks/rename-safety.mjs` | Loop protection: worker detection, circuit breaker |
+| `~/.claude/hooks/rename-continuation.mjs` | Continuation detection and `-ptN` titles |
 | `~/.claude/settings.json` | Hook registration (modified during install) |
 | `~/.claude-rename.log` | Debug log (append-only) |
-| `~/.claude-rename.json` | Config (optional — set default model) |
+| `~/.claude-rename.json` | Config (optional — model, `maxSpawnsPerMinute`) |
+| `~/.claude/.session-namer-spawns` | Spawn timestamps for the circuit breaker |
+| `~/.claude/.session-namer-tripped` | Present while the breaker is tripped (why and when) |
 | `~/.claude/.session-namer-named/` | Marker files for idempotency (orphans pruned by `status`) |
 | `~/.claude/.session-namer-chains.json` | Part numbers for session chains (chain → session ID → part) |
 

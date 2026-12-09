@@ -1,10 +1,10 @@
 #!/bin/bash
 # claude-rename installer — sets up the auto-naming hook for Claude Code
-# Usage: curl -sL https://raw.githubusercontent.com/AKett93/claude-session-rename/main/install.sh | bash
+# Usage: curl -sL https://raw.githubusercontent.com/nogara/claude-session-rename/main/install.sh | bash
 
 set -euo pipefail
 
-REPO="AKett93/claude-session-rename"
+REPO="nogara/claude-session-rename"
 
 # Fetch the latest release tag from GitHub API
 LATEST_TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).tag_name||"")}catch{}})' 2>/dev/null || true)"
@@ -44,6 +44,10 @@ fs.writeFileSync(p, fs.readFileSync(p,'utf-8').replace('__CLAUDE_RENAME_VERSION_
 echo "  Hook ($LATEST_TAG) downloaded to $HOOK_FILE"
 curl -fsSL "$PROMPT_URL" -o "$PROMPT_FILE"
 echo "  Prompt helper downloaded to $PROMPT_FILE"
+for helper in rename-safety.mjs rename-continuation.mjs; do
+  curl -fsSL "$BASE_URL/src/$helper" -o "$HOOK_DIR/$helper"
+done
+echo "  Helper modules downloaded to $HOOK_DIR"
 
 # 2. Generate runner script (finds node across NVM/fnm/volta/system)
 cat > "$RUNNER_FILE" << RUNNER_EOF
@@ -125,5 +129,5 @@ echo "Done! New sessions will be auto-named after the first exchange."
 echo "No API key needed — uses your existing Claude Code subscription."
 echo ""
 echo "For CLI tools (list, backfill, rename), run:"
-echo "  npx github:AKett93/claude-session-rename <command>"
+echo "  npx github:nogara/claude-session-rename <command>"
 echo ""

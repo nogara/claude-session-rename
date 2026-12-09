@@ -32,8 +32,9 @@ import {
   openSync,
   readSync,
   closeSync,
+  realpathSync,
 } from "fs";
-import { join } from "path";
+import { join, dirname } from "path";
 import { homedir } from "os";
 import { fileURLToPath } from "url";
 import { spawn } from "child_process";
@@ -44,6 +45,16 @@ import {
   assignChainPart,
   formatChainTitle,
 } from "./title-prompt.mjs";
+import {
+  isWorkerContext,
+  acquireSpawnSlot,
+  DEFAULT_MAX_SPAWNS_PER_MINUTE,
+} from "./rename-safety.mjs";
+import {
+  detectContinuation,
+  computeContinuationTitle,
+  PICKUP_COMMAND_TAG,
+} from "./rename-continuation.mjs";
 
 const MARKER_DIR = join(homedir(), ".claude", ".session-namer-named");
 const CHAIN_REGISTRY = join(homedir(), ".claude", ".session-namer-chains.json");
@@ -55,7 +66,18 @@ export const STALE_MARKER_MS = 5 * 60 * 1000;
 // ─── Background Worker Mode ─────────────────────────────────────────────────
 // When invoked with --name, we're the background worker doing AI naming via claude -p.
 
-const IS_MAIN = Boolean(process.argv[1]) && fileURLToPath(import.meta.url) === process.argv[1];
+// Compare resolved paths: when ~/.claude or its hooks folder is a symlink
+// (dotfiles setups), argv[1] is the link path while import.meta.url is the
+// target, and a plain comparison would make the hook silently do nothing.
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+const IS_MAIN = isMainModule();
 
 if (IS_MAIN && process.argv.includes("--name")) {
   const idx = process.argv.indexOf("--name");
@@ -76,11 +98,23 @@ if (IS_MAIN && process.argv.includes("--name")) {
 
 async function main() {
   try {
+    // A naming worker's own `claude -p` session must never be named: that is
+    // how one Stop hook turns into an endless chain of workers.
+    if (isWorkerContext(process.env)) {
+      output();
+      return;
+    }
+
     const input = await readStdin();
     let data = {};
     try {
       data = JSON.parse(input);
     } catch {
+      output();
+      return;
+    }
+
+    if (isWorkerContext({}, data.cwd || data.directory || "")) {
       output();
       return;
     }
@@ -160,6 +194,16 @@ async function main() {
       return;
     }
 
+    // ── Circuit breaker: refuse to spawn when workers are piling up ──
+    const slot = acquireSpawnSlot({ maxPerMinute: getConfigMaxSpawns() });
+    if (!slot.allowed) {
+      if (slot.reason !== "breaker already tripped") {
+        log(`Circuit breaker tripped: ${slot.reason}. Naming paused; run 'claude-rename reset' to resume.`);
+      }
+      output();
+      return;
+    }
+
     // ── Spawn background AI naming worker ──
     mkdirSync(MARKER_DIR, { recursive: true });
     writeFileSync(markerPath, "naming");
@@ -189,7 +233,22 @@ async function nameSessionAI(sessionId, jsonlPath) {
     return;
   }
 
-  const { userMessages, assistantMessages } = extractMessages(jsonlPath);
+  const { userMessages, assistantMessages, sawPickup } = extractMessages(jsonlPath);
+  if (userMessages.length === 0 && !sawPickup) return;
+
+  // A session that continues an earlier one inherits its title with a -ptN
+  // suffix, without asking the model. Checkpoint-resume chains are handled
+  // below and take precedence.
+  if (!parseResumePrompt(userMessages[0])) {
+    const base = detectContinuation({ userMessages, sawPickup });
+    const continuationTitle = base && computeContinuationTitle(base, dirname(jsonlPath));
+    if (continuationTitle) {
+      writeTitle(jsonlPath, sessionId, continuationTitle);
+      markDone(join(MARKER_DIR, sessionId));
+      log(`Named (continuation of "${base}"): ${sessionId} → "${continuationTitle}"`);
+      return;
+    }
+  }
   if (userMessages.length === 0) return;
 
   const model = getConfigModel();
@@ -205,14 +264,22 @@ async function nameSessionAI(sessionId, jsonlPath) {
   }
 }
 
-export function getConfigModel() {
+function readConfig() {
   try {
-    const configPath = join(homedir(), ".claude-rename.json");
-    const config = JSON.parse(readFileSync(configPath, "utf-8"));
-    return config.model || "haiku";
+    const config = JSON.parse(readFileSync(join(homedir(), ".claude-rename.json"), "utf-8"));
+    return config && typeof config === "object" ? config : {};
   } catch {
-    return "haiku";
+    return {};
   }
+}
+
+export function getConfigModel() {
+  return readConfig().model || "haiku";
+}
+
+export function getConfigMaxSpawns() {
+  const n = readConfig().maxSpawnsPerMinute;
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_MAX_SPAWNS_PER_MINUTE;
 }
 
 function generateTitleViaClaude(userMessages, assistantMessages, model, chain = false) {
@@ -362,6 +429,9 @@ function hasMinimalConversation(jsonlPath) {
 function extractMessages(jsonlPath) {
   const userMessages = [];
   const assistantMessages = [];
+  // `/pickup` arrives as a command-tag user turn, which isSystemMessage
+  // filters out, so look for it in the raw text first.
+  let sawPickup = false;
 
   try {
     const lines = readFileSync(jsonlPath, "utf-8").split("\n");
@@ -371,8 +441,9 @@ function extractMessages(jsonlPath) {
         const entry = JSON.parse(line);
         if (entry.type === "user" && entry.message?.content) {
           const text = extractText(entry.message.content);
-          if (text && !isSystemMessage(text)) {
-            userMessages.push(text);
+          if (text) {
+            if (PICKUP_COMMAND_TAG.test(text)) sawPickup = true;
+            if (!isSystemMessage(text)) userMessages.push(text);
           }
         } else if (entry.type === "assistant" && entry.message?.content) {
           const text = extractText(entry.message.content);
@@ -382,7 +453,7 @@ function extractMessages(jsonlPath) {
     }
   } catch {}
 
-  return { userMessages, assistantMessages };
+  return { userMessages, assistantMessages, sawPickup };
 }
 
 function extractText(content) {
